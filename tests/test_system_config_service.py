@@ -148,6 +148,45 @@ class SystemConfigServiceTestCase(unittest.TestCase):
         self.assertEqual(checks["stock_list"]["status"], "configured")
         self.assertEqual(checks["notification"]["status"], "optional")
 
+    @patch("src.services.system_config_service._fetch_stock_list_from_api", return_value=["600519", "AAPL"])
+    def test_get_setup_status_accepts_remote_stock_list_fetch_api(self, mock_fetch_stock_list) -> None:
+        self._rewrite_env(
+            "LITELLM_MODEL=gemini/gemini-3-flash-preview",
+            "GEMINI_API_KEY=secret-key-value",
+            "STOCK_LIST=",
+            "STOCK_LIST_FETCH_API=https://example.com/watchlist.json",
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            status = self.service.get_setup_status()
+
+        checks = {check["key"]: check for check in status["checks"]}
+        self.assertTrue(status["is_complete"])
+        self.assertTrue(status["ready_for_smoke"])
+        self.assertNotIn("stock_list", status["required_missing_keys"])
+        self.assertEqual(checks["stock_list"]["status"], "configured")
+        self.assertIn("STOCK_LIST_FETCH_API", checks["stock_list"]["message"])
+        mock_fetch_stock_list.assert_called_once_with("https://example.com/watchlist.json")
+
+    @patch("src.services.system_config_service._fetch_stock_list_from_api", return_value=[])
+    def test_get_setup_status_requires_stock_list_when_remote_fetch_is_empty(self, mock_fetch_stock_list) -> None:
+        self._rewrite_env(
+            "LITELLM_MODEL=gemini/gemini-3-flash-preview",
+            "GEMINI_API_KEY=secret-key-value",
+            "STOCK_LIST=",
+            "STOCK_LIST_FETCH_API=https://example.com/watchlist.json",
+        )
+
+        with patch.dict(os.environ, {}, clear=True):
+            status = self.service.get_setup_status()
+
+        checks = {check["key"]: check for check in status["checks"]}
+        self.assertFalse(status["is_complete"])
+        self.assertIn("stock_list", status["required_missing_keys"])
+        self.assertEqual(checks["stock_list"]["status"], "needs_action")
+        self.assertIn("STOCK_LIST_FETCH_API", checks["stock_list"]["message"])
+        mock_fetch_stock_list.assert_called_once_with("https://example.com/watchlist.json")
+
     def test_get_setup_status_accepts_anspire_one_key_llm(self) -> None:
         self._rewrite_env(
             "ANSPIRE_API_KEYS=sk-anspire-test-value",
@@ -1494,6 +1533,41 @@ class SystemConfigServiceTestCase(unittest.TestCase):
             current_map["LITELLM_FALLBACK_MODELS"],
             "deepseek/deepseek-v4-flash",
         )
+
+    def test_update_stock_list_fetch_settings_does_not_mutate_llm_runtime_configuration(self) -> None:
+        self._rewrite_env(
+            "STOCK_LIST=600519,000001",
+            "STOCK_LIST_FETCH_API=https://example.com/watchlist.json",
+            "LITELLM_MODEL=openai/gpt-4o-mini",
+            "AGENT_LITELLM_MODEL=openai/gpt-4o-mini",
+            "VISION_MODEL=openai/gpt-4v",
+            "LITELLM_FALLBACK_MODELS=openai/gpt-4o,openai/gpt-4o-mini",
+            "LLM_TEMPERATURE=0.42",
+            "OPENAI_BASE_URL=https://api.openai.com/v1",
+            "OPENAI_API_KEYS=sk-test-old-value",
+        )
+
+        response = self.service.update(
+            config_version=self.manager.get_config_version(),
+            items=[
+                {"key": "STOCK_LIST", "value": "600519,000001,000001"},
+                {"key": "STOCK_LIST_FETCH_API", "value": "https://mirror.example.com/watchlist.txt"},
+            ],
+            reload_now=False,
+        )
+
+        self.assertTrue(response["success"])
+        current_map = self.manager.read_config_map()
+        self.assertEqual(current_map["LITELLM_MODEL"], "openai/gpt-4o-mini")
+        self.assertEqual(current_map["AGENT_LITELLM_MODEL"], "openai/gpt-4o-mini")
+        self.assertEqual(current_map["VISION_MODEL"], "openai/gpt-4v")
+        self.assertEqual(current_map["LITELLM_FALLBACK_MODELS"], "openai/gpt-4o,openai/gpt-4o-mini")
+        self.assertEqual(current_map["LLM_TEMPERATURE"], "0.42")
+        self.assertEqual(current_map["OPENAI_BASE_URL"], "https://api.openai.com/v1")
+        self.assertEqual(current_map["OPENAI_API_KEYS"], "sk-test-old-value")
+
+        warnings = "\n".join(response["warnings"])
+        self.assertNotIn("检测到已同步清理失效的运行时模型引用", warnings)
 
     @patch("litellm.completion")
     def test_test_llm_channel_does_not_persist_normalized_kimi_temperature(self, mock_completion) -> None:
